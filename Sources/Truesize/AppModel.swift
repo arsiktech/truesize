@@ -97,6 +97,8 @@ final class AppModel {
 
     private(set) var hasFullDiskAccess = false
     @ObservationIgnored private var tourStarted = false
+    /// Current size of the map view (set by the view; used by the UI tour).
+    @ObservationIgnored var mapSize: CGSize = CGSize(width: 900, height: 600)
     @ObservationIgnored private var compositionCache: [NodeIndex: [(Kind, Double)]] = [:]
 
     init() {
@@ -228,6 +230,7 @@ final class AppModel {
         progress = p.snapshot()
         let rootPath = scanRoot
         let whole = isWholeVolume
+        let fda = hasFullDiskAccess
         Task { [weak self] in
             while let self, case .scanning = self.scanState {
                 self.progress = p.snapshot()
@@ -247,11 +250,12 @@ final class AppModel {
                     rec = r
                 }
                 // compare with the latest earlier scan of the same root, then save this one
+                // compare only with a scan that could read the same folders
                 var change: ChangeSet?
-                if let storeRef, let base = storeRef.scans(root: rootPath).first {
+                if let storeRef, let base = storeRef.scans(root: rootPath).first(where: { $0.fullDiskAccess == fda }) {
                     change = ChangeSet(tree: t, baseline: base, sizes: storeRef.sizes(scanID: base.id))
                 }
-                _ = try? storeRef?.save(t, volume: vol)
+                _ = try? storeRef?.save(t, volume: vol, fullDiskAccess: fda)
                 let hist = storeRef?.scans() ?? []
                 await MainActor.run { [change, rec] in
                     self.finish(tree: t, volume: vol, recon: rec, changes: change, history: hist)

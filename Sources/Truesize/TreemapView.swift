@@ -53,6 +53,7 @@ struct TreemapView: View {
                 }
                 .onChange(of: model.nav) { _, nav in if let nav { animateNav(nav, size: geo.size) } }
                 .onChange(of: model.morphToken) { _, _ in animateMorph() }
+                .onChange(of: geo.size, initial: true) { _, s in model.mapSize = s }
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("Disk map of \(model.tree.map { $0.name[Int(model.current)] } ?? "")")
                 .accessibilityChildren { accessibilityTiles(tiles) }

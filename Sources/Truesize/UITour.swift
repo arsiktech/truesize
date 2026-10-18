@@ -17,6 +17,15 @@ enum UITour {
         guard let dir = outDir, let t = m.tree else { return }
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         var log: [String] = []
+        func shotNow(_ name: String) async {
+            for w in NSApp.windows where w.isVisible && !w.isSheet && w.contentView != nil {
+                let v = w.contentView!.superview ?? w.contentView!
+                guard let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) else { continue }
+                v.cacheDisplay(in: v.bounds, to: rep)
+                try? rep.representation(using: .png, properties: [:])?.write(to: dir.appendingPathComponent("\(name).png"))
+                break
+            }
+        }
         func shot(_ name: String) async {
             try? await Task.sleep(for: .milliseconds(900))
             for (i, w) in NSApp.windows.enumerated() where w.isVisible && w.contentView != nil {
@@ -26,7 +35,7 @@ enum UITour {
                 let suffix = w.isSheet ? "-sheet" : (i == 0 ? "" : "-w\(i)")
                 try? rep.representation(using: .png, properties: [:])?.write(to: dir.appendingPathComponent("\(name)\(suffix).png"))
             }
-            log.append("\(name): root=\(t.name[Int(m.current)]) selected=\(m.selected.map { t.name[Int($0)] } ?? "-") mode=\(m.sizeMode.rawValue) color=\(m.colorMode) query=\(m.query) tiles=\(m.layout(size: CGSize(width: 900, height: 600)).count)")
+            log.append("\(name): root=\(t.name[Int(m.current)]) selected=\(m.selected.map { t.name[Int($0)] } ?? "-") mode=\(m.sizeMode.rawValue) color=\(m.colorMode) query=\(m.query) tiles=\(m.layout(size: m.mapSize).count)")
         }
         await shot("01-root")
         m.sizeMode = .disk
@@ -35,7 +44,11 @@ enum UITour {
         // open the biggest folder, then the biggest folder inside it
         let first = t.children[0].filter { !t.children[Int($0)].isEmpty && !t.flags[Int($0)].contains(.aggregate) }.max { t.reclaim[Int($0)] < t.reclaim[Int($1)] }
         if let f = first {
-            m.open(f, from: nil)
+            // a mid-animation frame proves the zoom transition runs
+            let from = m.layout(size: m.mapSize).first { $0.key == .node(f) }?.rect
+            m.open(f, from: from)
+            try? await Task.sleep(for: .milliseconds(120))
+            await shotNow("03a-zoom-midframe")
             await shot("03-opened")
             if let inner = t.children[Int(f)].filter({ !t.children[Int($0)].isEmpty }).max(by: { t.reclaim[Int($0)] < t.reclaim[Int($1)] }) {
                 m.open(inner, from: nil)

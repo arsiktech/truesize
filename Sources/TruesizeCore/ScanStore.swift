@@ -13,6 +13,9 @@ public final class ScanStore: @unchecked Sendable {
         public var volumeUsed: Int64
         public var free: Int64
         public var attributed: Int64
+        /// Whether the scan ran with Full Disk Access. Scans with different
+        /// access see different folders, so they are not compared directly.
+        public var fullDiskAccess: Bool
     }
 
     public static let trackThreshold: Int64 = 10_000_000
@@ -30,6 +33,8 @@ public final class ScanStore: @unchecked Sendable {
                 volume_used INTEGER, free INTEGER, attributed INTEGER);
             CREATE TABLE IF NOT EXISTS nodes(scan_id INTEGER, path TEXT, disk INTEGER, reclaim INTEGER, PRIMARY KEY(scan_id, path)) WITHOUT ROWID;
             """)
+        // migration: access level per scan (older rows count as unknown = -1)
+        try? exec("ALTER TABLE scans ADD COLUMN fda INTEGER DEFAULT -1")
     }
 
     public static func defaultStore() throws -> ScanStore {
@@ -52,11 +57,11 @@ public final class ScanStore: @unchecked Sendable {
 
     /// Saves the scan and returns its id.
     @discardableResult
-    public func save(_ t: ScanTree, volume: VolumeInfo?) throws -> Int64 {
+    public func save(_ t: ScanTree, volume: VolumeInfo?, fullDiskAccess: Bool = false) throws -> Int64 {
         lock.lock(); defer { lock.unlock() }
         try exec("BEGIN")
         var st: OpaquePointer?
-        sqlite3_prepare_v2(db, "INSERT INTO scans(date, root, seconds, files, volume_used, free, attributed) VALUES (?,?,?,?,?,?,?)", -1, &st, nil)
+        sqlite3_prepare_v2(db, "INSERT INTO scans(date, root, seconds, files, volume_used, free, attributed, fda) VALUES (?,?,?,?,?,?,?,?)", -1, &st, nil)
         sqlite3_bind_double(st, 1, t.scannedAt.timeIntervalSince1970)
         sqlite3_bind_text(st, 2, t.rootPath, -1, Self.transient)
         sqlite3_bind_double(st, 3, t.duration)
@@ -64,6 +69,7 @@ public final class ScanStore: @unchecked Sendable {
         sqlite3_bind_int64(st, 5, volume?.volumeUsed ?? 0)
         sqlite3_bind_int64(st, 6, volume?.free ?? 0)
         sqlite3_bind_int64(st, 7, t.reclaim[0])
+        sqlite3_bind_int64(st, 8, fullDiskAccess ? 1 : 0)
         sqlite3_step(st); sqlite3_finalize(st)
         let id = sqlite3_last_insert_rowid(db)
         sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO nodes(scan_id, path, disk, reclaim) VALUES (?,?,?,?)", -1, &st, nil)
@@ -89,13 +95,14 @@ public final class ScanStore: @unchecked Sendable {
     public func scans(root: String? = nil) -> [ScanRecord] {
         lock.lock(); defer { lock.unlock() }
         var st: OpaquePointer?
-        sqlite3_prepare_v2(db, "SELECT id, date, root, seconds, files, volume_used, free, attributed FROM scans ORDER BY date DESC", -1, &st, nil)
+        sqlite3_prepare_v2(db, "SELECT id, date, root, seconds, files, volume_used, free, attributed, fda FROM scans ORDER BY date DESC", -1, &st, nil)
         var out: [ScanRecord] = []
         while sqlite3_step(st) == SQLITE_ROW {
             let r = ScanRecord(id: sqlite3_column_int64(st, 0), date: Date(timeIntervalSince1970: sqlite3_column_double(st, 1)),
                                root: String(cString: sqlite3_column_text(st, 2)), seconds: sqlite3_column_double(st, 3),
                                files: sqlite3_column_int64(st, 4), volumeUsed: sqlite3_column_int64(st, 5),
-                               free: sqlite3_column_int64(st, 6), attributed: sqlite3_column_int64(st, 7))
+                               free: sqlite3_column_int64(st, 6), attributed: sqlite3_column_int64(st, 7),
+                               fullDiskAccess: sqlite3_column_int64(st, 8) == 1)
             if root == nil || r.root == root { out.append(r) }
         }
         sqlite3_finalize(st)

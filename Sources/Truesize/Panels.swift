@@ -36,7 +36,7 @@ struct SidebarView: View {
                     Label("Change", systemImage: "chart.line.uptrend.xyaxis").tag(ColorMode.change)
                 }
                 .pickerStyle(.inline).labelsHidden()
-                Text(model.changes.map { "Change compares with \(Fmt.scanDate($0.baseline.date))." } ?? "Change needs an earlier scan. It works from your next scan on.")
+                Text(model.changes.map { "Change compares with \(Fmt.scanDate($0.baseline.date))." } ?? "Change needs an earlier scan with the same Full Disk Access setting. It works from your next scan on.")
                     .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(3).fixedSize(horizontal: false, vertical: true)
             }
             if !model.history.isEmpty {

@@ -30,5 +30,13 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
-codesign --force --sign - --timestamp=none "$APP"
+# A stable signing identity keeps the Full Disk Access grant across rebuilds
+# (an ad-hoc signature changes every build, so macOS forgets the grant).
+SIGN_ID=${SIGN_ID:-"Hermes Local Signing"}
+if security find-identity -v -p codesigning | grep -q "$SIGN_ID"; then
+  codesign --force --sign "$SIGN_ID" --timestamp=none "$APP"
+else
+  echo "signing identity '$SIGN_ID' not found; using ad-hoc (Full Disk Access must be re-granted after each build)"
+  codesign --force --sign - --timestamp=none "$APP"
+fi
 echo "built $APP ($VERSION)"
