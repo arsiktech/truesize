@@ -7,6 +7,7 @@ struct InspectorView: View {
 
     var body: some View {
         ScrollView {
+            let _ = model.version
             if let t = model.tree {
                 let n = model.selected ?? model.current
                 VStack(alignment: .leading, spacing: 0) {

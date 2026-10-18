@@ -86,7 +86,7 @@ struct ContentView: View {
             TrashSheet(node: t.node)
         }
         .task {
-            if model.tree == nil, case .idle = model.scanState { model.scan() }
+            model.launch()
         }
     }
 
@@ -99,6 +99,9 @@ struct ContentView: View {
         switch model.scanState {
         case .scanning where model.tree == nil:
             ScanningView()
+        case .loading:
+            VStack(spacing: 10) { ProgressView(); Text("Opening the last scan…").foregroundStyle(.secondary) }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .failed(let why) where model.tree == nil:
             ContentUnavailableView("The scan failed", systemImage: "exclamationmark.triangle", description: Text(why))
         default:
@@ -113,7 +116,6 @@ struct ContentView: View {
                 }
                 .padding(12)
                 .overlay(alignment: .bottom) { ToastView().padding(.bottom, 44) }
-                .overlay(alignment: .top) { if case .scanning = model.scanState { RescanPill().padding(.top, 6) } }
                 .onExitCommand { if model.selected != nil { model.selected = nil } else { model.up() } }
                 .focusable()
                 .focusEffectDisabled()
@@ -152,13 +154,17 @@ struct ToastView: View {
 struct RescanPill: View {
     @Environment(AppModel.self) private var model
     var body: some View {
-        HStack(spacing: 8) {
-            ProgressView().controlSize(.small)
-            Text("Rescanning · \(Fmt.count(model.progress?.files ?? 0)) files").monospacedDigit()
+        HStack(spacing: 6) {
+            ProgressView().controlSize(.mini)
+            if model.showingSavedScan, let t = model.tree {
+                Text("Showing the scan from \(Fmt.scanDate(t.scannedAt)) · updating · \(Fmt.count(model.progress?.files ?? 0)) files").monospacedDigit()
+            } else {
+                Text("Rescanning · \(Fmt.count(model.progress?.files ?? 0)) files").monospacedDigit()
+            }
             Button("Cancel") { model.cancelScan() }.buttonStyle(.borderless)
         }
         .font(.system(size: 12))
-        .padding(.horizontal, 12).padding(.vertical, 6)
-        .background(.regularMaterial, in: Capsule())
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
     }
 }

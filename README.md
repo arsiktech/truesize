@@ -18,12 +18,17 @@ The folder-level figure adds the shared blocks of clone families (`ATTR_CMNEXT_C
 
 The capacity bar adds up to the volume's own used space (`ATTR_VOL_SPACEUSED`). The unexplained remainder is shown as its own block, "Not in any folder".
 
+## Opening
+
+The app keeps the last scan of each disk or folder (about 25 MB for 2.8 million items, LZFSE-compressed). When you open the app, the last map appears in about a second. A fresh scan runs behind it, then replaces it without losing your place. Your open folder and selection are kept by path.
+
 ## Safety
 
 - Move to Trash only. Nothing is deleted permanently.
 - Before trashing, the app checks `lsof` for apps holding files inside. It blocks the action if any do.
 - iCloud Drive, Photos libraries, Syncthing folders and cloud storage are marked as synced, with a warning that deletion spreads to other devices.
-- App-managed stores (Mail, Messages, Photos) and system folders cannot be trashed from the app.
+- You can trash apps and app data, with a warning about what that means. System folders and the top-level home and Library folders can't be trashed, though their contents can. Mail, Messages and Photos storage must be cleaned inside those apps.
+- If an app has files open inside the item, the sheet names it and switches to a red button. It doesn't block you, as in Finder.
 - After you empty the Trash, the app measures the real free-space change and shows it next to the prediction.
 
 ## Build and run

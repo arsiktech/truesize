@@ -139,6 +139,20 @@ struct ScannerTests {
         #expect(t.disk[0] == total)
     }
 
+    @Test("A saved tree reopens identical")
+    func archiveRoundTrip() throws {
+        let data = try t.archive(volume: nil, scanID: 7, fullDiskAccess: true)
+        let (u, h) = try ScanTree.unarchive(data)
+        #expect(h.scanID == 7 && h.fullDiskAccess)
+        #expect(u.count == t.count)
+        #expect(u.name == t.name && u.parent == t.parent)
+        #expect(u.disk == t.disk && u.reclaim == t.reclaim && u.visible == t.visible && u.sharedUnknown == t.sharedUnknown)
+        #expect(u.flags == t.flags && u.kind == t.kind && u.sync == t.sync && u.dominant == t.dominant)
+        #expect(u.unattributedShared == t.unattributedShared && u.totalFiles == t.totalFiles)
+        for i in 0..<t.count { #expect(Set(u.children[i]) == Set(t.children[i])) }
+        #expect(u.node(atNames: ["clones", "clone.bin"]) == t.node("clones/clone.bin"))
+    }
+
     @Test("Totals add up from the children")
     func totals() {
         for i in 0..<t.count where !t.children[i].isEmpty {

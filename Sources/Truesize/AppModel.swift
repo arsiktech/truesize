@@ -53,7 +53,7 @@ struct Measurement: Identifiable {
     var measured: Int64?
 }
 
-enum ScanState { case idle, scanning, failed(String) }
+enum ScanState { case idle, loading, scanning, failed(String) }
 
 @Observable @MainActor
 final class AppModel {
@@ -96,6 +96,8 @@ final class AppModel {
     var toast: Toast?
 
     private(set) var hasFullDiskAccess = false
+    /// True while the map shows the saved previous scan and a fresh one runs.
+    private(set) var showingSavedScan = false
     @ObservationIgnored private var tourStarted = false
     /// Current size of the map view (set by the view; used by the UI tour).
     @ObservationIgnored var mapSize: CGSize = CGSize(width: 900, height: 600)
@@ -255,13 +257,17 @@ final class AppModel {
                 if let storeRef, let base = storeRef.scans(root: rootPath).first(where: { $0.fullDiskAccess == fda }) {
                     change = ChangeSet(tree: t, baseline: base, sizes: storeRef.sizes(scanID: base.id))
                 }
-                _ = try? storeRef?.save(t, volume: vol, fullDiskAccess: fda)
+                let scanID = try? storeRef?.save(t, volume: vol, fullDiskAccess: fda)
                 let hist = storeRef?.scans() ?? []
                 await MainActor.run { [change, rec] in
-                    self.finish(tree: t, volume: vol, recon: rec, changes: change, history: hist)
+                    self.finish(tree: t, volume: vol, recon: rec, changes: change, history: hist, fromSaved: false)
+                }
+                // keep this scan so the next launch can show it at once
+                if let data = try? t.archive(volume: vol, scanID: scanID, fullDiskAccess: fda) {
+                    try? data.write(to: TreeCache.url(for: rootPath), options: .atomic)
                 }
             } catch ScanError.cancelled {
-                await MainActor.run { self.scanState = .idle }
+                await MainActor.run { self.scanState = .idle; self.showingSavedScan = false }
             } catch {
                 await MainActor.run { self.scanState = .failed("\(error)") }
             }
@@ -270,15 +276,56 @@ final class AppModel {
 
     func cancelScan() { activeProgress?.cancel() }
 
-    private func finish(tree t: ScanTree, volume v: VolumeInfo?, recon r: Reconciliation?, changes c: ChangeSet?, history h: [ScanStore.ScanRecord]) {
+    /// Opens the saved last scan immediately, then rescans in the background.
+    func launch() {
+        guard tree == nil, case .idle = scanState else { return }
+        let args = ProcessInfo.processInfo.arguments
+        let url = TreeCache.url(for: scanRoot)
+        guard !args.contains("--fresh"), FileManager.default.fileExists(atPath: url.path) else { scan(); return }
+        scanState = .loading
+        let storeRef = store
+        let whole = isWholeVolume
+        Task.detached(priority: .userInitiated) {
+            guard let data = try? Data(contentsOf: url), let (t, h) = try? ScanTree.unarchive(data) else {
+                await MainActor.run { self.scanState = .idle; self.scan() }
+                return
+            }
+            var rec: Reconciliation?
+            if whole, let v = h.volume {
+                // the "Not in any folder" node has no reclaim, so the root figure is unchanged by it
+                rec = Reconciliation(tree: t, volume: v)
+            }
+            var change: ChangeSet?
+            if let storeRef, let base = storeRef.scans(root: h.rootPath)
+                .first(where: { $0.fullDiskAccess == h.fullDiskAccess && $0.id != h.scanID && $0.date < h.scannedAt }) {
+                change = ChangeSet(tree: t, baseline: base, sizes: storeRef.sizes(scanID: base.id))
+            }
+            let hist = storeRef?.scans() ?? []
+            await MainActor.run { [change, rec] in
+                self.finish(tree: t, volume: h.volume, recon: rec, changes: change, history: hist, fromSaved: true)
+                self.scan()
+            }
+        }
+    }
+
+    private func finish(tree t: ScanTree, volume v: VolumeInfo?, recon r: Reconciliation?, changes c: ChangeSet?, history h: [ScanStore.ScanRecord], fromSaved: Bool) {
+        // keep the user's place when a newer scan replaces the one on screen
+        let oldStack = tree.map { old in stack.map { old.names(of: $0) } } ?? []
+        let oldSelected = tree.flatMap { old in selected.map { old.names(of: $0) } }
+        let replacing = tree != nil
         tree = t; volume = v; recon = r; changes = c; history = h
-        stack = [0]; selected = nil
+        showingSavedScan = fromSaved
+        var newStack: [NodeIndex] = [0]
+        for names in oldStack.dropFirst() { if let n = t.node(atNames: names) { newStack.append(n) } else { break } }
+        stack = newStack
+        selected = oldSelected.flatMap { t.node(atNames: $0) }
         compositionCache.removeAll()
         computeKindTotals()
         version += 1
         scanState = .idle
         if !query.isEmpty { scheduleSearch() }
-        if UITour.outDir != nil && !tourStarted { tourStarted = true; Task { await UITour.run(self) } }
+        if replacing && !fromSaved { show(Toast(text: "Updated to the scan that just finished.")) }
+        if UITour.outDir != nil && !fromSaved && !tourStarted { tourStarted = true; Task { await UITour.run(self) } }
     }
 
     func chooseFolderAndScan() {
@@ -354,12 +401,28 @@ final class AppModel {
         let f = t.flags[Int(n)]
         if n == 0 { return isWholeVolume ? "This is the whole disk." : "This is the folder you scanned. Scan its parent folder to remove it." }
         if f.contains(.unaccounted) || f.contains(.mountPoint) { return "This is not a file you can move to the Trash." }
-        if f.contains(.aggregate) { return "Open the folder in Finder to choose which small files to remove." }
-        if safety(n) == .useTheApp { return "An app manages this. Delete items inside that app instead." }
+        if f.contains(.aggregate) { return "These are many small files. Reveal the folder in Finder to pick which to remove." }
         let p = t.finderPath(of: n)
-        let protected = ["/Applications", "/Library", "/System", "/Users", "/private", "/opt", "/usr", NSHomeDirectory(), NSHomeDirectory() + "/Library"]
-        if protected.contains(p) { return "macOS or your apps need this folder." }
+        if Self.isProtected(p) { return "macOS needs this folder. Open it and remove what is inside instead." }
+        if Classifier.inAppOwnedStore(t, n) || t.sync[Int(n)] == .photos {
+            return "Mail, Messages and Photos manage this storage. Delete large items inside the app."
+        }
         return nil
+    }
+
+    /// Folders the system or the home layout depends on. Their contents can be trashed; they cannot.
+    static func isProtected(_ p: String) -> Bool {
+        let home = NSHomeDirectory()
+        let exact: Set<String> = ["/", "/Applications", "/Library", "/System", "/Users", "/private", "/opt", "/usr", "/bin", "/sbin",
+                                  "/cores", "/Volumes", "/private/var", "/private/tmp", "/private/etc", "/opt/homebrew",
+                                  home, home + "/Library", home + "/Library/Application Support", home + "/Library/Containers",
+                                  home + "/Library/Group Containers", home + "/Library/Caches", home + "/Library/Preferences",
+                                  home + "/Library/Mobile Documents", home + "/Library/CloudStorage", home + "/Library/Developer",
+                                  home + "/Desktop", home + "/Documents", home + "/Downloads", home + "/Pictures", home + "/Movies",
+                                  home + "/Music", home + "/Applications", home + "/Public", home + "/.Trash"]
+        if exact.contains(p) { return true }
+        let prefixes = ["/System/", "/usr/", "/bin/", "/sbin/", "/private/var/db/", "/private/var/vm", "/Library/Apple/", "/private/etc/"]
+        return prefixes.contains { p.hasPrefix($0) }
     }
 
     func performTrash(_ n: NodeIndex) {
@@ -369,6 +432,7 @@ final class AppModel {
         let predicted = t.reclaim[Int(n)]
         let before = VolumeInfo.freeBytes() ?? 0
         var result: NSURL?
+        NSLog("Truesize trash: %@", path)
         do {
             try FileManager.default.trashItem(at: URL(fileURLWithPath: path), resultingItemURL: &result)
         } catch {

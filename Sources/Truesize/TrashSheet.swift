@@ -52,7 +52,7 @@ struct TrashSheet: View {
             let name = t.name[k]
             let sync = t.sync[k]
             let safety = Classifier.safety(t, node)
-            let risky = sync != .none || safety != .regenerable
+            let risky = sync != .none || safety != .regenerable || isOpen
             VStack(alignment: .leading, spacing: 12) {
                 Text("Move “\(name)” to the Trash?").font(.system(size: 15, weight: .semibold))
                 Text("You’ll get back about **\(Fmt.bytes(t.reclaim[k]))** after you empty the Trash. Until then you can put it back.")
@@ -66,6 +66,8 @@ struct TrashSheet: View {
                     }
                     switch safety {
                     case .regenerable: check(.ok, "Regenerable. " + (Classifier.guidance(t, node) ?? "Its app recreates it when needed."))
+                    case .useTheApp where name.hasSuffix(".app"): check(.info, "Moving an app to the Trash uninstalls it. Its settings stay in your Library.")
+                    case .useTheApp: check(.info, "App data. The app that made it may lose settings or downloads, or simply recreate it.")
                     default: check(.info, "Your own data. Check you have a copy before you empty the Trash.")
                     }
                     if t.flags[k].contains(.lowerBound) {
@@ -88,7 +90,7 @@ struct TrashSheet: View {
                     .keyboardShortcut(.defaultAction)
                     .buttonStyle(.borderedProminent)
                     .tint(risky ? .red : .accentColor)
-                    .disabled(isBlockedByOpenFiles)
+                    .disabled(open == .checking)
                 }
             }
             .font(.system(size: 13))
@@ -98,7 +100,7 @@ struct TrashSheet: View {
         }
     }
 
-    private var isBlockedByOpenFiles: Bool { if case .found = open { return true }; return false }
+    private var isOpen: Bool { if case .found = open { return true }; return false }
 
     @ViewBuilder private var openRow: some View {
         switch open {
@@ -108,7 +110,7 @@ struct TrashSheet: View {
                 Text("Checking whether any app has files open in it…")
             }
         case .none: check(.ok, "Nothing inside is open right now.")
-        case .found(let apps): check(.bad, "**In use by \(apps.prefix(4).joined(separator: ", "))\(apps.count > 4 ? " and others" : "").** Quit \(apps.count == 1 ? "it" : "them") first.")
+        case .found(let apps): check(.bad, "**In use by \(apps.prefix(4).joined(separator: ", "))\(apps.count > 4 ? " and others" : "").** Quit \(apps.count == 1 ? "it" : "them") first, or the app may misbehave.")
         case .unknown(let why): check(.info, why + " Make sure the app that uses it is closed.")
         }
     }

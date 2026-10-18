@@ -181,6 +181,7 @@ public final class ScanTree: @unchecked Sendable {
             visible[k] -= visible[ii]; fileCount[k] -= fileCount[ii]
             n = n == 0 ? -1 : parent[k]
         }
+        totalFiles -= fileCount[ii]
     }
 
     /// All descendants (pre-order), including `i`.

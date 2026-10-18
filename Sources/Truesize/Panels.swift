@@ -80,6 +80,7 @@ struct CapacityStrip: View {
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
+        let _ = model.version
         if let v = model.volume, model.isWholeVolume, let r = model.recon {
             let used = v.capacity - v.free
             VStack(alignment: .leading, spacing: 7) {
@@ -196,9 +197,13 @@ struct Breadcrumbs: View {
                         .foregroundStyle(i == model.stack.count - 1 ? .primary : .secondary)
                         .lineLimit(1)
                 }
-                Spacer()
-                Text("\(Fmt.bytes(model.value(model.current))) \(model.sizeMode == .reclaim ? "you’d get back" : "on disk")")
-                    .font(.system(size: 12)).foregroundStyle(.secondary).monospacedDigit()
+                Spacer(minLength: 12)
+                if case .scanning = model.scanState {
+                    RescanPill()
+                } else {
+                    Text("\(Fmt.bytes(model.value(model.current))) \(model.sizeMode == .reclaim ? "you’d get back" : "on disk")")
+                        .font(.system(size: 12)).foregroundStyle(.secondary).monospacedDigit()
+                }
             }
             .font(.system(size: 13))
         }

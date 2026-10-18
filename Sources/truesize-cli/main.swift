@@ -84,6 +84,18 @@ case "scan":
     let data = try! JSONSerialization.data(withJSONObject: out, options: [.prettyPrinted, .sortedKeys])
     print(String(decoding: data, as: UTF8.self))
 
+case "archive":
+    // Benchmarks the saved-scan format: scan, write, read back.
+    let opts = args[1] == "data" ? ScanOptions.dataVolume() : ScanOptions(root: args[1])
+    let t = try! Scanner.scan(opts)
+    var c = Date()
+    let data = try! t.archive(volume: VolumeInfo.read(), scanID: nil, fullDiskAccess: false)
+    let enc = Date().timeIntervalSince(c)
+    c = Date()
+    let (u, _) = try! ScanTree.unarchive(data)
+    let dec = Date().timeIntervalSince(c)
+    print("nodes \(t.count) bytes \(data.count) encode \(String(format: "%.2f", enc)) s decode \(String(format: "%.2f", dec)) s same=\(u.disk == t.disk && u.name == t.name)")
+
 case "measure":
     // Predicts what deleting <path> frees, deletes it, and measures the free-space change.
     // Restricted to the scratch directory so it can never touch real data.

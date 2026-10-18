@@ -157,7 +157,7 @@ public enum Classifier {
         }
     }
 
-    static func inAppOwnedStore(_ t: ScanTree, _ i: NodeIndex) -> Bool {
+    public static func inAppOwnedStore(_ t: ScanTree, _ i: NodeIndex) -> Bool {
         var n = i
         while n > 0 {
             let p = t.parent[Int(n)]
