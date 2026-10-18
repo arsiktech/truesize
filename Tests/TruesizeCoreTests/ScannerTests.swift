@@ -119,6 +119,10 @@ struct ScannerTests {
         #expect(t.r("partial") == 8 * MiB)  // true value is 20 MiB; APFS does not say who shares the other 12
         #expect(t.flags[Int(t.node("partial")!)].contains(.lowerBound))
         #expect(t.unattributedShared == 24 * MiB)
+        // the upper bound is capped by what is on disk
+        #expect(t.reclaimUpperBound(t.node("partial")!) == 32 * MiB)
+        // full clones and hard links are exact, never flagged
+        #expect(!t.flags[Int(t.node("clones")!)].contains(.lowerBound))
     }
 
     @Test("Every file's allocated size equals stat(2) st_blocks × 512")

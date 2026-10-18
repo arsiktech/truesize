@@ -266,20 +266,17 @@ public enum Scanner {
         }
         // reclaim contributions that only exist when all owners are inside a folder
         var extra = [Int64](repeating: 0, count: t.count)
-        for (_, g) in b.linkGroups {
-            if g.owners.count >= Int(g.links) { extra[Int(lca(g.owners))] += g.priv }
-            else { for o in g.owners { t.flags[Int(o)].insert(.lowerBound) } }
-        }
+        // Links or clones with partners outside the scan are exact: deleting
+        // them here never frees the shared blocks.
+        for (_, g) in b.linkGroups where g.owners.count >= Int(g.links) { extra[Int(lca(g.owners))] += g.priv }
         for (_, g) in b.cloneGroups {
             if g.owners.count >= Int(g.refs) { extra[Int(lca(g.owners))] += g.shared }
-            else {
-                t.unattributedShared += g.shared
-                for o in g.owners { t.flags[Int(o)].insert(.lowerBound) }
-            }
+            else { t.unattributedShared += g.shared }
         }
+        // Partial clones: APFS reports what each file holds alone, not who shares the rest.
         for (o, shared) in b.partialOwners {
             t.unattributedShared += shared
-            t.flags[Int(o)].insert(.lowerBound)
+            t.sharedUnknown[Int(o)] += shared
         }
         // 2. aggregate bottom-up
         for i in stride(from: t.count - 1, through: 1, by: -1) {
@@ -287,9 +284,15 @@ public enum Scanner {
             let p = Int(t.parent[i])
             t.disk[p] += t.disk[i]; t.reclaim[p] += t.reclaim[i]; t.visible[p] += t.visible[i]
             t.fileCount[p] += t.fileCount[i]; t.newest[p] = max(t.newest[p], t.newest[i])
+            t.sharedUnknown[p] += t.sharedUnknown[i]
             t.flags[p].formUnion(t.flags[i].intersection(NodeFlags.propagating))
         }
         t.reclaim[0] += extra[0]
+        // Flag a lower bound only where the unknown part matters (>= 1 MB and >= 5%).
+        for i in 0..<t.count {
+            let u = min(t.sharedUnknown[i], max(0, t.disk[i] - t.reclaim[i]))
+            if u >= 1 << 20 && Double(u) >= Double(t.reclaim[i]) * 0.05 { t.flags[i].insert(.lowerBound) }
+        }
         // 3. classify top-down, then dominant kind bottom-up
         Classifier.classify(t)
     }

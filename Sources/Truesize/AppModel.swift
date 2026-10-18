@@ -67,7 +67,7 @@ final class AppModel {
     private(set) var scanStarted = Date()
     private(set) var scanRoot = "/System/Volumes/Data"
     var isWholeVolume: Bool { scanRoot == "/System/Volumes/Data" }
-    private var activeProgress: ScanProgress?
+    @ObservationIgnored private var activeProgress: ScanProgress?
 
     // navigation
     private(set) var stack: [NodeIndex] = [0]
@@ -82,23 +82,27 @@ final class AppModel {
     var query = "" { didSet { scheduleSearch() } }
     private(set) var matchMask: [Bool]?
     private(set) var matchList: [NodeIndex] = []
-    private var searchTask: Task<Void, Never>?
+    @ObservationIgnored private var searchTask: Task<Void, Never>?
 
     // history
-    private var store: ScanStore?
+    @ObservationIgnored private var store: ScanStore?
     private(set) var history: [ScanStore.ScanRecord] = []
     private(set) var changes: ChangeSet?
 
     // trash
     var trashTarget: NodeIndex?
     private(set) var measurements: [Measurement] = []
-    private var measureTimer: Timer?
+    @ObservationIgnored private var measureTimer: Timer?
     var toast: Toast?
 
     private(set) var hasFullDiskAccess = false
-    private var compositionCache: [NodeIndex: [(Kind, Double)]] = [:]
+    @ObservationIgnored private var tourStarted = false
+    @ObservationIgnored private var compositionCache: [NodeIndex: [(Kind, Double)]] = [:]
 
     init() {
+        // `--scan <path>` scans a folder instead of the whole disk (used for testing).
+        let args = ProcessInfo.processInfo.arguments
+        if let i = args.firstIndex(of: "--scan"), i + 1 < args.count { scanRoot = URL(fileURLWithPath: args[i + 1]).standardizedFileURL.path }
         store = try? ScanStore.defaultStore()
         history = store?.scans() ?? []
         refreshAccess()
@@ -144,24 +148,44 @@ final class AppModel {
         return sum
     }
 
-    /// Kind totals by stored bytes, for the capacity bar.
+    /// Capacity bar segments: unique bytes per kind, then shared, unaccounted, other volumes.
     private(set) var kindTotals: [(Kind, Int64)] = []
+    /// Shared blocks APFS could not attribute to a single folder (partial clones).
+    private(set) var sharedTotal: Int64 = 0
 
     private func computeKindTotals() {
-        guard let t = tree else { kindTotals = []; return }
+        guard let t = tree else { kindTotals = []; sharedTotal = 0; return }
         var m = [Int64](repeating: 0, count: Kind.allCases.count)
-        for i in 0..<t.count where t.children[i].isEmpty { m[Int(t.kind[i].rawValue)] += t.reclaim[i] }
-        // shared blocks that are attributed at folder level, and unattributed shared bytes, go to the folder's dominant kind
-        kindTotals = Kind.allCases.compactMap { k in m[Int(k.rawValue)] > 0 ? (k, m[Int(k.rawValue)]) : nil }
-        if let r = recon, isWholeVolume {
-            let attributedLeaves = m.reduce(0, +)
-            let rest = r.attributed + r.unattributedShared - attributedLeaves
-            if rest > 0 { kindTotals.append((.system, 0)); kindTotals.removeLast() ; sharedTotal = rest } else { sharedTotal = 0 }
+        for i in 0..<t.count {
+            if t.flags[i].contains(.unaccounted) { continue }
+            let kids = t.children[i]
+            // own share: a leaf's private bytes, or blocks attributed at this folder (clone families, hard links)
+            let own = kids.isEmpty ? t.reclaim[i] : t.reclaim[i] - kids.reduce(Int64(0)) { $0 + t.reclaim[Int($1)] }
+            if own > 0 { m[Int((kids.isEmpty ? t.kind[i] : t.dominant[i]).rawValue)] += own }
         }
-        kindTotals.sort { $0.1 > $1.1 }
+        kindTotals = Kind.allCases.compactMap { k in m[Int(k.rawValue)] > 0 && k != .system ? (k, m[Int(k.rawValue)]) : nil }
+            .sorted { $0.1 > $1.1 }
+        sharedTotal = t.unattributedShared
     }
-    /// Bytes in files that are shared between clones or hard links (counted once).
-    private(set) var sharedTotal: Int64 = 0
+
+    @ObservationIgnored private var changedCache: (version: Int, list: [NodeIndex])?
+
+    /// Nodes that changed most since the baseline, preferring the deepest node that carries the change.
+    func changedMost() -> [NodeIndex] {
+        if let c = changedCache, c.version == version { return c.list }
+        guard let t = tree, let c = changes else { return [] }
+        var cands: [(NodeIndex, Int64)] = []
+        for i in 1..<t.count { if let d = c.delta[i], abs(d) > 500_000_000, !t.flags[i].contains(.aggregate) { cands.append((NodeIndex(i), d)) } }
+        cands.sort { abs($0.1) > abs($1.1) }
+        var out: [NodeIndex] = []
+        for (n, d) in cands where out.count < 6 {
+            if let ci = out.firstIndex(where: { t.isAncestor($0, of: n) }), let pd = c.delta[Int(out[ci])], abs(d) > abs(pd) * 7 / 10 { out[ci] = n; continue }
+            if out.contains(where: { t.isAncestor($0, of: n) || t.isAncestor(n, of: $0) }) { continue }
+            out.append(n)
+        }
+        changedCache = (version, out)
+        return out
+    }
 
     // MARK: navigation
 
@@ -227,7 +251,7 @@ final class AppModel {
                 if let storeRef, let base = storeRef.scans(root: rootPath).first {
                     change = ChangeSet(tree: t, baseline: base, sizes: storeRef.sizes(scanID: base.id))
                 }
-                try? storeRef?.save(t, volume: vol)
+                _ = try? storeRef?.save(t, volume: vol)
                 let hist = storeRef?.scans() ?? []
                 await MainActor.run { [change, rec] in
                     self.finish(tree: t, volume: vol, recon: rec, changes: change, history: hist)
@@ -250,6 +274,7 @@ final class AppModel {
         version += 1
         scanState = .idle
         if !query.isEmpty { scheduleSearch() }
+        if UITour.outDir != nil && !tourStarted { tourStarted = true; Task { await UITour.run(self) } }
     }
 
     func chooseFolderAndScan() {
@@ -323,7 +348,7 @@ final class AppModel {
     func trashBlocker(_ n: NodeIndex) -> String? {
         guard let t = tree else { return "No scan." }
         let f = t.flags[Int(n)]
-        if n == 0 { return "This is the whole disk." }
+        if n == 0 { return isWholeVolume ? "This is the whole disk." : "This is the folder you scanned. Scan its parent folder to remove it." }
         if f.contains(.unaccounted) || f.contains(.mountPoint) { return "This is not a file you can move to the Trash." }
         if f.contains(.aggregate) { return "Open the folder in Finder to choose which small files to remove." }
         if safety(n) == .useTheApp { return "An app manages this. Delete items inside that app instead." }
@@ -404,8 +429,10 @@ final class AppModel {
     // MARK: layout
 
     private struct LayoutKey: Equatable { var root: NodeIndex; var mode: SizeMode; var size: CGSize; var version: Int }
-    private var layoutKey: LayoutKey?
-    private var layoutCache: [Tile] = []
+    @ObservationIgnored private var layoutKey: LayoutKey?
+    @ObservationIgnored private var layoutCache: [Tile] = []
+    /// The layout before the latest change, for morph animations.
+    @ObservationIgnored private(set) var previousLayout: [Tile] = []
 
     func layout(size: CGSize) -> [Tile] {
         let key = LayoutKey(root: current, mode: sizeMode, size: size, version: version)
@@ -435,6 +462,7 @@ final class AppModel {
             }
         }
         layoutKey = key
+        previousLayout = layoutCache
         layoutCache = tiles
         return tiles
     }

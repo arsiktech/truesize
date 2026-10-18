@@ -84,5 +84,39 @@ case "scan":
     let data = try! JSONSerialization.data(withJSONObject: out, options: [.prettyPrinted, .sortedKeys])
     print(String(decoding: data, as: UTF8.self))
 
+case "measure":
+    // Predicts what deleting <path> frees, deletes it, and measures the free-space change.
+    // Restricted to the scratch directory so it can never touch real data.
+    let target = URL(fileURLWithPath: args[1]).standardizedFileURL.path
+    let scratch = NSHomeDirectory() + "/.hermes/cache/scratch/"
+    guard target.hasPrefix(scratch) else { print("measure only works under \(scratch)"); exit(2) }
+    let t: ScanTree
+    do { t = try Scanner.scan(ScanOptions(root: target)) } catch { print("scan failed: \(error)"); exit(1) }
+    let predicted = t.reclaim[0]
+    sync()
+    // let background writers settle, then take the median of a few samples
+    func freeNow() -> Int64 {
+        var xs: [Int64] = []
+        for _ in 0..<5 { xs.append(VolumeInfo.freeBytes() ?? 0); usleep(200_000) }
+        return xs.sorted()[2]
+    }
+    let before = freeNow()
+    try? FileManager.default.removeItem(atPath: target)
+    sync()
+    var after = freeNow()
+    // APFS frees blocks asynchronously; wait until the figure stops rising (max 20 s)
+    for _ in 0..<20 {
+        sleep(1)
+        let x = freeNow()
+        if x <= after + 1_000_000 { after = max(after, x); break }
+        after = x
+    }
+    let measured = after - before
+    let out: [String: Any] = ["path": target, "disk": t.disk[0], "predicted": predicted, "measured": measured,
+                              "errorBytes": measured - predicted,
+                              "errorPercentOfPrediction": predicted > 0 ? Double(measured - predicted) / Double(predicted) * 100 : 0]
+    let data = try! JSONSerialization.data(withJSONObject: out, options: [.prettyPrinted, .sortedKeys])
+    print(String(decoding: data, as: UTF8.self))
+
 default: usage()
 }

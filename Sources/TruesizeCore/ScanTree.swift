@@ -21,8 +21,8 @@ public struct NodeFlags: OptionSet, Sendable, Hashable {
     public static let purgeable = NodeFlags(rawValue: 1 << 6)
     /// Contains files that share blocks with other files (clones).
     public static let sharesBlocks = NodeFlags(rawValue: 1 << 7)
-    /// The reclaim figure is a lower bound: some shared blocks could not be
-    /// attributed (partial clones, or clone/link partners outside this folder).
+    /// The reclaim figure is a lower bound by a meaningful margin: partial clones
+    /// inside share blocks with files APFS does not name (see `sharedUnknown`).
     public static let lowerBound = NodeFlags(rawValue: 1 << 8)
     /// Contains hard-linked files.
     public static let hardLinked = NodeFlags(rawValue: 1 << 9)
@@ -34,7 +34,7 @@ public struct NodeFlags: OptionSet, Sendable, Hashable {
     public static let unaccounted = NodeFlags(rawValue: 1 << 12)
 
     /// Flags that describe contents and therefore propagate to ancestors.
-    static let propagating: NodeFlags = [.unreadable, .sparse, .dataless, .purgeable, .sharesBlocks, .lowerBound, .hardLinked]
+    static let propagating: NodeFlags = [.unreadable, .sparse, .dataless, .purgeable, .sharesBlocks, .hardLinked]
 }
 
 public enum Kind: UInt8, CaseIterable, Sendable, Codable {
@@ -90,6 +90,15 @@ public final class ScanTree: @unchecked Sendable {
     public var sync: [SyncKind] = []
     /// Kind that holds most of this node's bytes (for colouring folders).
     public var dominant: [Kind] = []
+    /// Bytes in partial clones inside this node whose sharing partners APFS does
+    /// not name. Deleting the node frees between `reclaim` and `reclaim + sharedUnknown`.
+    public var sharedUnknown: [Int64] = []
+
+    /// Upper bound of what deleting the node frees.
+    public func reclaimUpperBound(_ i: NodeIndex) -> Int64 {
+        let k = Int(i)
+        return min(disk[k], reclaim[k] + sharedUnknown[k])
+    }
 
     /// Shared bytes that could not be attributed to one folder (partial clones,
     /// clone families with members outside the scan). Counted once per file.
@@ -111,7 +120,7 @@ public final class ScanTree: @unchecked Sendable {
         let i = NodeIndex(name.count)
         name.append(n); parent.append(p); children.append([])
         disk.append(0); reclaim.append(0); visible.append(0); fileCount.append(0); newest.append(0)
-        flags.append(f); kind.append(.user); sync.append(.none); dominant.append(.user)
+        flags.append(f); kind.append(.user); sync.append(.none); dominant.append(.user); sharedUnknown.append(0)
         if p >= 0 { children[Int(p)].append(i) }
         return i
     }

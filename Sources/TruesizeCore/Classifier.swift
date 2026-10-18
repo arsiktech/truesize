@@ -85,6 +85,13 @@ public enum Classifier {
         var locked = [Bool](repeating: false, count: t.count)
         let wholeVolume = t.rootPath == "/System/Volumes/Data"
         t.kind[0] = .user
+        if !wholeVolume {
+            // a folder scan: classify the root from its own name and its parent's
+            let comps = t.rootPath.split(separator: "/").map(String.init)
+            let name = comps.last ?? "", parent = comps.dropLast().last ?? "", grand = comps.dropLast(2).last ?? ""
+            t.kind[0] = rule(name: name, parentName: parent, grandName: grand, depth: 9, parentKind: .user, isDir: true) ?? .user
+            if parent == "Library" && grand == (NSHomeDirectory() as NSString).lastPathComponent, t.kind[0] == .user { t.kind[0] = .app }
+        }
         for i in 1..<t.count {
             let p = Int(t.parent[i])
             depth[i] = depth[p] + 1
@@ -137,7 +144,7 @@ public enum Classifier {
     public static func safety(_ t: ScanTree, _ i: NodeIndex) -> Safety {
         let k = Int(i)
         if t.flags[k].contains(.unaccounted) || t.flags[k].contains(.mountPoint) { return .notAFile }
-        if i == 0 { return .notAFile }
+        if i == 0 && t.rootPath == "/System/Volumes/Data" { return .notAFile }
         if t.sync[k] == .photos { return .useTheApp }
         if inAppOwnedStore(t, i) { return .useTheApp }
         // A folder's safety follows its own kind, not its contents: a project
