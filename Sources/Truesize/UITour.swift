@@ -71,6 +71,22 @@ enum UITour {
             await shot("07-changes")
             m.colorMode = .type
         }
+        // a fresh scan must keep the open folder and the selection
+        if let r = regen {
+            m.reveal(r)
+            let stackBefore = m.stack.map { t.names(of: $0).joined(separator: "/") }
+            let selBefore = t.names(of: r).joined(separator: "/")
+            m.scan()
+            while true { try? await Task.sleep(for: .milliseconds(300)); if case .idle = m.scanState { break } }
+            if let t2 = m.tree {
+                let stackAfter = m.stack.map { t2.names(of: $0).joined(separator: "/") }
+                let selAfter = m.selected.map { t2.names(of: $0).joined(separator: "/") } ?? "-"
+                log.append("keep-place: newTree=\(t2 !== t) stackKept=\(stackBefore == stackAfter) selectionKept=\(selBefore == selAfter) [\(selAfter)]")
+            }
+            await shot("09-after-rescan")
+        }
+        guard let t = m.tree else { return }
+        _ = t
         m.go(toDepth: 0)
         m.selected = nil
         m.query = "node_modules"
