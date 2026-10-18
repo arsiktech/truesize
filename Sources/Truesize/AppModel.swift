@@ -1,0 +1,472 @@
+import AppKit
+import Observation
+import SwiftUI
+import TruesizeCore
+
+enum SizeMode: String, CaseIterable, Identifiable {
+    case reclaim, disk
+    var id: String { rawValue }
+    var label: String { self == .reclaim ? "You’d get back" : "On disk" }
+}
+
+enum ColorMode: Hashable { case type, change }
+
+enum TileKey: Hashable {
+    case node(NodeIndex)
+    case rest(NodeIndex)  // "N smaller items" inside this parent
+}
+
+struct Tile: Identifiable {
+    var key: TileKey
+    var rect: CGRect
+    var node: NodeIndex?        // nil for .rest
+    var owner: NodeIndex        // node for .node, parent for .rest
+    var isGroup: Bool
+    var level: Int
+    var restCount: Int = 0
+    var id: TileKey { key }
+}
+
+struct NavEvent: Equatable {
+    let id = UUID()
+    var inward: Bool
+    var from: CGRect?           // zoom in: source rect in the old layout
+    var focus: NodeIndex?       // zoom out: node whose new rect we zoom back to
+    static func == (a: NavEvent, b: NavEvent) -> Bool { a.id == b.id }
+}
+
+struct Toast: Identifiable {
+    let id = UUID()
+    var text: String
+    var actionTitle: String?
+    var action: (@MainActor () -> Void)?
+}
+
+struct Measurement: Identifiable {
+    let id = UUID()
+    var name: String
+    var originalPath: String
+    var trashedURL: URL
+    var predicted: Int64
+    var freeBefore: Int64
+    var date = Date()
+    var measured: Int64?
+}
+
+enum ScanState { case idle, scanning, failed(String) }
+
+@Observable @MainActor
+final class AppModel {
+    // scan
+    private(set) var tree: ScanTree?
+    private(set) var version = 0
+    private(set) var volume: VolumeInfo?
+    private(set) var recon: Reconciliation?
+    private(set) var scanState: ScanState = .idle
+    private(set) var progress: ScanProgress.Snapshot?
+    private(set) var scanStarted = Date()
+    private(set) var scanRoot = "/System/Volumes/Data"
+    var isWholeVolume: Bool { scanRoot == "/System/Volumes/Data" }
+    private var activeProgress: ScanProgress?
+
+    // navigation
+    private(set) var stack: [NodeIndex] = [0]
+    var selected: NodeIndex?
+    private(set) var nav: NavEvent?
+    var current: NodeIndex { stack.last ?? 0 }
+
+    // display
+    var sizeMode: SizeMode = .reclaim { didSet { if oldValue != sizeMode { compositionCache.removeAll(); morphToken += 1 } } }
+    var colorMode: ColorMode = .type
+    private(set) var morphToken = 0
+    var query = "" { didSet { scheduleSearch() } }
+    private(set) var matchMask: [Bool]?
+    private(set) var matchList: [NodeIndex] = []
+    private var searchTask: Task<Void, Never>?
+
+    // history
+    private var store: ScanStore?
+    private(set) var history: [ScanStore.ScanRecord] = []
+    private(set) var changes: ChangeSet?
+
+    // trash
+    var trashTarget: NodeIndex?
+    private(set) var measurements: [Measurement] = []
+    private var measureTimer: Timer?
+    var toast: Toast?
+
+    private(set) var hasFullDiskAccess = false
+    private var compositionCache: [NodeIndex: [(Kind, Double)]] = [:]
+
+    init() {
+        store = try? ScanStore.defaultStore()
+        history = store?.scans() ?? []
+        refreshAccess()
+    }
+
+    func refreshAccess() {
+        hasFullDiskAccess = FileManager.default.isReadableFile(atPath: "/Library/Application Support/com.apple.TCC/TCC.db")
+    }
+
+    // MARK: values
+
+    func value(_ n: NodeIndex) -> Int64 {
+        guard let t = tree else { return 0 }
+        let k = Int(n)
+        if sizeMode == .reclaim { return t.flags[k].contains(.unaccounted) ? 0 : t.reclaim[k] }
+        return t.disk[k]
+    }
+
+    func delta(_ n: NodeIndex) -> Int64? { changes?.delta[safe: Int(n)] ?? nil }
+
+    func safety(_ n: NodeIndex) -> Safety { tree.map { Classifier.safety($0, n) } ?? .notAFile }
+
+    func composition(_ n: NodeIndex) -> [(Kind, Double)] {
+        if let c = compositionCache[n] { return c }
+        guard let t = tree else { return [] }
+        var m: [Kind: Double] = [:]
+        for c in t.children[Int(n)] { let v = Double(value(c)); if v > 0 { m[t.dominant[Int(c)], default: 0] += v } }
+        let total = m.values.reduce(0, +)
+        let out = total > 0 ? m.sorted { $0.value > $1.value }.map { ($0.key, $0.value / total) } : []
+        compositionCache[n] = out
+        return out
+    }
+
+    var regenerableTotal: Int64 {
+        guard let t = tree else { return 0 }
+        // top-most regenerable folders, so nested ones are not counted twice
+        var sum: Int64 = 0
+        var stack: [NodeIndex] = [0]
+        while let n = stack.popLast() {
+            if n != 0 && Classifier.safety(t, n) == .regenerable && t.sync[Int(n)] == .none { sum += t.reclaim[Int(n)]; continue }
+            for c in t.children[Int(n)] where t.disk[Int(c)] > 50_000_000 { stack.append(c) }
+        }
+        return sum
+    }
+
+    /// Kind totals by stored bytes, for the capacity bar.
+    private(set) var kindTotals: [(Kind, Int64)] = []
+
+    private func computeKindTotals() {
+        guard let t = tree else { kindTotals = []; return }
+        var m = [Int64](repeating: 0, count: Kind.allCases.count)
+        for i in 0..<t.count where t.children[i].isEmpty { m[Int(t.kind[i].rawValue)] += t.reclaim[i] }
+        // shared blocks that are attributed at folder level, and unattributed shared bytes, go to the folder's dominant kind
+        kindTotals = Kind.allCases.compactMap { k in m[Int(k.rawValue)] > 0 ? (k, m[Int(k.rawValue)]) : nil }
+        if let r = recon, isWholeVolume {
+            let attributedLeaves = m.reduce(0, +)
+            let rest = r.attributed + r.unattributedShared - attributedLeaves
+            if rest > 0 { kindTotals.append((.system, 0)); kindTotals.removeLast() ; sharedTotal = rest } else { sharedTotal = 0 }
+        }
+        kindTotals.sort { $0.1 > $1.1 }
+    }
+    /// Bytes in files that are shared between clones or hard links (counted once).
+    private(set) var sharedTotal: Int64 = 0
+
+    // MARK: navigation
+
+    func open(_ n: NodeIndex, from rect: CGRect?) {
+        guard let t = tree, t.isDirectory(n) || !t.children[Int(n)].isEmpty else { selected = n; return }
+        stack = t.ancestors(of: n)
+        selected = nil
+        nav = NavEvent(inward: true, from: rect, focus: nil)
+    }
+
+    func up() { go(toDepth: stack.count - 2) }
+
+    func go(toDepth d: Int) {
+        guard d >= 0, d < stack.count - 1 else { return }
+        let prev = stack[d + 1]
+        stack = Array(stack.prefix(d + 1))
+        selected = prev
+        nav = NavEvent(inward: false, from: nil, focus: prev)
+    }
+
+    /// Shows `n` selected inside its parent folder.
+    func reveal(_ n: NodeIndex) {
+        guard let t = tree else { return }
+        let p = n == 0 ? NodeIndex(0) : t.parent[Int(n)]
+        stack = t.ancestors(of: p)
+        selected = n == 0 ? nil : n
+        nav = NavEvent(inward: true, from: nil, focus: nil)
+    }
+
+    // MARK: scanning
+
+    func scan(root: String? = nil) {
+        if case .scanning = scanState { return }
+        if let root { scanRoot = root }
+        refreshAccess()
+        let p = ScanProgress()
+        activeProgress = p
+        scanState = .scanning
+        scanStarted = Date()
+        progress = p.snapshot()
+        let rootPath = scanRoot
+        let whole = isWholeVolume
+        Task { [weak self] in
+            while let self, case .scanning = self.scanState {
+                self.progress = p.snapshot()
+                try? await Task.sleep(for: .milliseconds(150))
+            }
+        }
+        let storeRef = store
+        Task.detached(priority: .userInitiated) {
+            do {
+                let opts = whole ? ScanOptions.dataVolume() : ScanOptions(root: rootPath)
+                let t = try Scanner.scan(opts, progress: p)
+                let vol = VolumeInfo.read(path: rootPath)
+                var rec: Reconciliation?
+                if whole, let vol {
+                    let r = Reconciliation(tree: t, volume: vol)
+                    t.addUnaccounted(r)
+                    rec = r
+                }
+                // compare with the latest earlier scan of the same root, then save this one
+                var change: ChangeSet?
+                if let storeRef, let base = storeRef.scans(root: rootPath).first {
+                    change = ChangeSet(tree: t, baseline: base, sizes: storeRef.sizes(scanID: base.id))
+                }
+                try? storeRef?.save(t, volume: vol)
+                let hist = storeRef?.scans() ?? []
+                await MainActor.run { [change, rec] in
+                    self.finish(tree: t, volume: vol, recon: rec, changes: change, history: hist)
+                }
+            } catch ScanError.cancelled {
+                await MainActor.run { self.scanState = .idle }
+            } catch {
+                await MainActor.run { self.scanState = .failed("\(error)") }
+            }
+        }
+    }
+
+    func cancelScan() { activeProgress?.cancel() }
+
+    private func finish(tree t: ScanTree, volume v: VolumeInfo?, recon r: Reconciliation?, changes c: ChangeSet?, history h: [ScanStore.ScanRecord]) {
+        tree = t; volume = v; recon = r; changes = c; history = h
+        stack = [0]; selected = nil
+        compositionCache.removeAll()
+        computeKindTotals()
+        version += 1
+        scanState = .idle
+        if !query.isEmpty { scheduleSearch() }
+    }
+
+    func chooseFolderAndScan() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Scan"
+        if panel.runModal() == .OK, let url = panel.url { scan(root: url.path) }
+    }
+
+    func scanWholeDisk() { scan(root: "/System/Volumes/Data") }
+
+    // MARK: search
+
+    private func scheduleSearch() {
+        searchTask?.cancel()
+        let q = query.trimmingCharacters(in: .whitespaces).lowercased()
+        guard !q.isEmpty, let t = tree else { matchMask = nil; matchList = []; return }
+        searchTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(220))
+            if Task.isCancelled { return }
+            let result = await Task.detached(priority: .userInitiated) { () -> ([Bool], [NodeIndex]) in
+                var mask = [Bool](repeating: false, count: t.count)
+                var hits: [NodeIndex] = []
+                for i in 1..<t.count where !t.flags[i].contains(.aggregate) {
+                    if t.name[i].range(of: q, options: [.caseInsensitive, .diacriticInsensitive]) != nil {
+                        hits.append(NodeIndex(i))
+                        var n = NodeIndex(i)
+                        while n > 0 && !mask[Int(n)] { mask[Int(n)] = true; n = t.parent[Int(n)] }
+                    }
+                }
+                mask[0] = true
+                hits.sort { t.disk[Int($0)] > t.disk[Int($1)] }
+                // keep the largest, skipping hits inside an already listed hit
+                var list: [NodeIndex] = []
+                for h in hits where list.count < 30 { if !list.contains(where: { t.isAncestor($0, of: h) }) { list.append(h) } }
+                return (mask, list)
+            }.value
+            if Task.isCancelled { return }
+            self?.matchMask = result.0
+            self?.matchList = result.1
+        }
+    }
+
+    func isDimmed(_ n: NodeIndex) -> Bool {
+        guard let m = matchMask else { return false }
+        return !(m[safe: Int(n)] ?? false)
+    }
+
+    // MARK: Finder and Trash
+
+    func revealInFinder(_ n: NodeIndex) {
+        guard let t = tree else { return }
+        let url = URL(fileURLWithPath: t.finderPath(of: n))
+        if t.flags[Int(n)].contains(.aggregate) {
+            NSWorkspace.shared.open(URL(fileURLWithPath: t.finderPath(of: t.parent[Int(n)])))
+        } else {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        }
+    }
+
+    func copyPath(_ n: NodeIndex) {
+        guard let t = tree else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(t.finderPath(of: n), forType: .string)
+        show(Toast(text: "Copied the path."))
+    }
+
+    /// Why a node cannot be moved to the Trash, or nil if it can.
+    func trashBlocker(_ n: NodeIndex) -> String? {
+        guard let t = tree else { return "No scan." }
+        let f = t.flags[Int(n)]
+        if n == 0 { return "This is the whole disk." }
+        if f.contains(.unaccounted) || f.contains(.mountPoint) { return "This is not a file you can move to the Trash." }
+        if f.contains(.aggregate) { return "Open the folder in Finder to choose which small files to remove." }
+        if safety(n) == .useTheApp { return "An app manages this. Delete items inside that app instead." }
+        let p = t.finderPath(of: n)
+        let protected = ["/Applications", "/Library", "/System", "/Users", "/private", "/opt", "/usr", NSHomeDirectory(), NSHomeDirectory() + "/Library"]
+        if protected.contains(p) { return "macOS or your apps need this folder." }
+        return nil
+    }
+
+    func performTrash(_ n: NodeIndex) {
+        guard let t = tree else { return }
+        let path = t.finderPath(of: n)
+        let name = t.name[Int(n)]
+        let predicted = t.reclaim[Int(n)]
+        let before = VolumeInfo.freeBytes() ?? 0
+        var result: NSURL?
+        do {
+            try FileManager.default.trashItem(at: URL(fileURLWithPath: path), resultingItemURL: &result)
+        } catch {
+            show(Toast(text: "Couldn’t move “\(name)” to the Trash: \(error.localizedDescription)"))
+            return
+        }
+        let wasSelectedParent = t.parent[Int(n)]
+        t.detach(n)
+        if let i = stack.firstIndex(of: n) { stack = Array(stack.prefix(i)) }
+        selected = nil
+        _ = wasSelectedParent
+        compositionCache.removeAll()
+        computeKindTotals()
+        version += 1
+        morphToken += 1
+        if let url = result as URL? {
+            measurements.insert(Measurement(name: name, originalPath: path, trashedURL: url, predicted: predicted, freeBefore: before), at: 0)
+            startMeasuring()
+        }
+        show(Toast(text: "Moved “\(name)” to the Trash. Empty the Trash to get back about \(Fmt.bytes(predicted)).",
+                   actionTitle: "Open Trash", action: {
+                       NSWorkspace.shared.open(URL(fileURLWithPath: NSHomeDirectory() + "/.Trash"))
+                   }))
+    }
+
+    private func startMeasuring() {
+        guard measureTimer == nil else { return }
+        measureTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.checkMeasurements() }
+        }
+    }
+
+    private func checkMeasurements() {
+        var pending = false
+        for i in measurements.indices where measurements[i].measured == nil {
+            let m = measurements[i]
+            let fm = FileManager.default
+            if fm.fileExists(atPath: m.trashedURL.path) { pending = true; continue }
+            if fm.fileExists(atPath: m.originalPath) {
+                // put back from the Trash
+                measurements[i].measured = -1
+                continue
+            }
+            let now = VolumeInfo.freeBytes() ?? m.freeBefore
+            measurements[i].measured = now - m.freeBefore
+            let gained = now - m.freeBefore
+            let pct = m.predicted > 0 ? Double(gained - m.predicted) / Double(m.predicted) * 100 : 0
+            show(Toast(text: "Trash emptied. Free space grew by \(Fmt.bytes(gained)); predicted \(Fmt.bytes(m.predicted)) (\(pct >= 0 ? "+" : "")\(String(format: "%.1f", pct))%). Other apps writing at the same time can shift this."))
+        }
+        if !pending { measureTimer?.invalidate(); measureTimer = nil }
+    }
+
+    func show(_ t: Toast) {
+        toast = t
+        let id = t.id
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(t.actionTitle == nil ? 6 : 10))
+            if self?.toast?.id == id { self?.toast = nil }
+        }
+    }
+
+    // MARK: layout
+
+    private struct LayoutKey: Equatable { var root: NodeIndex; var mode: SizeMode; var size: CGSize; var version: Int }
+    private var layoutKey: LayoutKey?
+    private var layoutCache: [Tile] = []
+
+    func layout(size: CGSize) -> [Tile] {
+        let key = LayoutKey(root: current, mode: sizeMode, size: size, version: version)
+        if key == layoutKey { return layoutCache }
+        guard let t = tree else { return [] }
+        var tiles: [Tile] = []
+        let bounds = CGRect(origin: .zero, size: size).insetBy(dx: 2, dy: 2)
+        for (k, r) in Treemap.layout(items(t, of: current, area: bounds.width * bounds.height), in: bounds) {
+            switch k {
+            case .rest(let p):
+                tiles.append(Tile(key: k, rect: r.insetBy(dx: 1, dy: 1), node: nil, owner: p, isGroup: false, level: 0, restCount: restCount(t, p, area: bounds.width * bounds.height)))
+            case .node(let n):
+                let hasKids = !t.children[Int(n)].isEmpty
+                if hasKids && r.width > 76 && r.height > 56 {
+                    let g = r.insetBy(dx: 2, dy: 2)
+                    tiles.append(Tile(key: k, rect: g, node: n, owner: n, isGroup: true, level: 0))
+                    let inner = CGRect(x: g.minX + 3, y: g.minY + 22, width: g.width - 6, height: g.height - 25)
+                    for (ck, cr) in Treemap.layout(items(t, of: n, area: inner.width * inner.height), in: inner) {
+                        switch ck {
+                        case .rest(let p): tiles.append(Tile(key: ck, rect: cr.insetBy(dx: 1, dy: 1), node: nil, owner: p, isGroup: false, level: 1, restCount: restCount(t, p, area: inner.width * inner.height)))
+                        case .node(let c): tiles.append(Tile(key: ck, rect: cr.insetBy(dx: 1, dy: 1), node: c, owner: c, isGroup: false, level: 1))
+                        }
+                    }
+                } else {
+                    tiles.append(Tile(key: k, rect: r.insetBy(dx: 1, dy: 1), node: n, owner: n, isGroup: false, level: 0))
+                }
+            }
+        }
+        layoutKey = key
+        layoutCache = tiles
+        return tiles
+    }
+
+    private static let minTileArea: CGFloat = 40
+    private static let maxTiles = 300
+
+    private func visibleChildren(_ t: ScanTree, of n: NodeIndex, area: CGFloat) -> (shown: [NodeIndex], rest: Int64, restCount: Int) {
+        let kids = t.children[Int(n)].filter { value($0) > 0 }.sorted { value($0) > value($1) }
+        let total = kids.reduce(Int64(0)) { $0 + value($1) }
+        guard total > 0 else { return ([], 0, 0) }
+        let scale = area / CGFloat(total)
+        var shown: [NodeIndex] = []
+        var rest: Int64 = 0, restCount = 0
+        for c in kids {
+            if shown.count < Self.maxTiles && CGFloat(value(c)) * scale >= Self.minTileArea { shown.append(c) }
+            else { rest += value(c); restCount += 1 }
+        }
+        if restCount == 1, let only = kids.first(where: { !shown.contains($0) }) { shown.append(only); rest = 0; restCount = 0 }
+        return (shown, rest, restCount)
+    }
+
+    private func items(_ t: ScanTree, of n: NodeIndex, area: CGFloat) -> [Treemap.Item<TileKey>] {
+        let v = visibleChildren(t, of: n, area: area)
+        var items = v.shown.map { Treemap.Item(id: TileKey.node($0), value: Double(value($0))) }
+        if v.rest > 0 { items.append(Treemap.Item(id: .rest(n), value: Double(v.rest))) }
+        return items
+    }
+
+    private func restCount(_ t: ScanTree, _ n: NodeIndex, area: CGFloat) -> Int { visibleChildren(t, of: n, area: area).restCount }
+}
+
+extension Array {
+    subscript(safe i: Int) -> Element? { i >= 0 && i < count ? self[i] : nil }
+}
