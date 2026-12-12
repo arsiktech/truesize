@@ -1,0 +1,23 @@
+# Security and minor/patch dependency updates. Majors are not opened as version updates;
+# they go to the daily release card. GitHub Actions: security updates only.
+version: 2
+updates:
+  - package-ecosystem: "swift"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "09:00"
+      timezone: "Atlantic/Canary"
+    open-pull-requests-limit: 5
+    groups:
+      swift-security:
+        applies-to: security-updates
+        patterns: ["*"]
+      swift-minor-patch:
+        applies-to: version-updates
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
